@@ -17,6 +17,8 @@
 --                  Writes happen with the service role (webhooks) or via API.
 --   "Deployment"   anon: read: none. authenticated users: read OWN rows.
 --                  Writes happen with the service role (webhooks) or via API.
+--   "GithubWebhookDelivery" anon: none. authenticated: none. Only the API
+--                  (service role / Prisma connection) touches delivery records.
 -- ============================================================
 
 ALTER TABLE public."User"        ENABLE ROW LEVEL SECURITY;
@@ -24,6 +26,8 @@ ALTER TABLE public."Project"     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public."PipelineRun" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public."TestReport"  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public."Deployment"  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public."GithubWebhookDelivery" ENABLE ROW LEVEL SECURITY;
+-- No policies for GithubWebhookDelivery: it is server-only (RLS default deny).
 
 -- ------------------------------------------------------------------
 -- public."User"

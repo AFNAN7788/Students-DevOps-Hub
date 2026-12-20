@@ -18,6 +18,8 @@ import Card, { CardBody, CardHeader } from "../components/ui/Card.jsx";
 import Badge from "../components/ui/Badge.jsx";
 import Skeleton from "../components/ui/Skeleton.jsx";
 import EmptyState from "../components/ui/EmptyState.jsx";
+import GitHubConnect from "../components/GitHubConnect.jsx";
+import PipelinesPanel from "../components/PipelinesPanel.jsx";
 import { projectApi, getApiErrorMessage } from "../api/client.js";
 
 function StatCardSkeleton({ className = "" }) {
@@ -188,6 +190,12 @@ export default function Dashboard() {
               </CardBody>
             </Card>
           </div>
+
+          {/* GitHub integration */}
+          <GitHubConnect />
+
+          {/* GitHub Actions CI/CD pipelines (real DB/webhook data) */}
+          <PipelinesPanel />
 
           {/* Recent projects */}
           <div className="space-y-4">

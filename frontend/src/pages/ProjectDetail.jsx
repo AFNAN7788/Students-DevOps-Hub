@@ -21,6 +21,7 @@ import Tabs, { TabPanel } from "../components/ui/Tabs.jsx";
 import EmptyState from "../components/ui/EmptyState.jsx";
 import Modal from "../components/ui/Modal.jsx";
 import { projectApi, getApiErrorMessage } from "../api/client.js";
+import { PIPELINE_STATUS_LABELS, formatDuration } from "../utils/pipelines.js";
 
 function statusColor(status) {
   const map = {
@@ -398,30 +399,66 @@ export default function ProjectDetail() {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-navy-200">
-                      <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Ref</th>
+                      <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Workflow</th>
+                      <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Branch</th>
                       <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Commit</th>
                       <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Status</th>
                       <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Duration</th>
                       <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase">Trigger</th>
                       <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase text-right">Date</th>
+                      <th scope="col" className="px-4 py-3 text-xs font-semibold text-slate-400 uppercase text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-navy-200/50">
                     {pipelines.map((p) => (
                       <tr key={p.id} className="hover:bg-navy-100/30 transition-colors">
+                        <td className="px-4 py-3 text-sm">
+                          <Link
+                            to={`/pipelines/${p.id}`}
+                            className="font-medium text-white hover:text-primary-300 transition-colors"
+                          >
+                            {p.workflow_name || "Workflow"}
+                          </Link>
+                        </td>
                         <td className="px-4 py-3 text-sm text-white">{p.ref || "—"}</td>
                         <td className="px-4 py-3 text-sm font-mono text-slate-400">
                           {p.commit_sha?.slice(0, 7) || "—"}
                         </td>
                         <td className="px-4 py-3">
-                          <Badge status={p.status} />
+                          <Badge
+                            status={p.status}
+                            label={PIPELINE_STATUS_LABELS[p.status] || p.status}
+                          />
                         </td>
                         <td className="px-4 py-3 text-sm text-slate-400">
-                          {p.duration_ms ? `${Math.floor(p.duration_ms / 1000)}s` : "—"}
+                          {formatDuration(p.duration_ms)}
                         </td>
-                        <td className="px-4 py-3 text-sm text-slate-500 capitalize">{p.trigger || "—"}</td>
+                        <td className="px-4 py-3 text-sm text-slate-500 capitalize">
+                          {p.event || p.trigger || "—"}
+                        </td>
                         <td className="px-4 py-3 text-sm text-slate-400 text-right">
                           {p.created_at ? new Date(p.created_at).toLocaleDateString() : "—"}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center gap-2">
+                            <Link
+                              to={`/pipelines/${p.id}`}
+                              className="text-xs text-primary-400 hover:text-primary-300 transition-colors"
+                            >
+                              Details
+                            </Link>
+                            {p.workflow_url && (
+                              <a
+                                href={p.workflow_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label="Open workflow run on GitHub"
+                                className="text-slate-400 hover:text-primary-300 transition-colors"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                              </a>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

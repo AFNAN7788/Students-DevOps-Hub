@@ -131,6 +131,29 @@ export const authApi = {
   health: () => api.get("/health"),
 };
 
+// ─── GitHub integration endpoints ───
+// The access token never reaches the browser: /status returns only the public
+// GitHub profile and /repos is proxied by the backend.
+export const githubApi = {
+  status: () => api.get("/github/status"),
+  connect: () => api.get("/github/connect"),
+  repos: () => api.get("/github/repos"),
+  disconnect: () => api.post("/github/disconnect"),
+  // GitHub Actions metadata for a repository linked to one of the user's projects.
+  workflows: (owner, repo) =>
+    api.get(`/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/workflows`),
+  runs: (owner, repo, params = {}) =>
+    api.get(`/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/runs`, { params }),
+};
+
+// ─── Pipeline (GitHub Actions) endpoints ───
+export const pipelineApi = {
+  list: (params = {}) => api.get("/pipelines", { params }),
+  get: (id) => api.get(`/pipelines/${id}`),
+  // Pulls the latest runs from GitHub Actions for the user's linked projects.
+  sync: (data = {}) => api.post("/pipelines/sync", data),
+};
+
 // ─── Project endpoints ───
 export const projectApi = {
   dashboard: () => api.get("/projects/dashboard"),

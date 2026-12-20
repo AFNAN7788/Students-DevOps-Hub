@@ -14,6 +14,7 @@ import MyProjects from "./pages/MyProjects.jsx";
 import AddProject from "./pages/AddProject.jsx";
 import EditProject from "./pages/EditProject.jsx";
 import ProjectDetail from "./pages/ProjectDetail.jsx";
+import PipelineDetail from "./pages/PipelineDetail.jsx";
 import Settings from "./pages/Settings.jsx";
 import NotFound from "./pages/NotFound.jsx";
 
@@ -135,6 +136,14 @@ export default function App() {
               element={
                 <ProtectedRoute>
                   <ProjectDetail />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/pipelines/:id"
+              element={
+                <ProtectedRoute>
+                  <PipelineDetail />
                 </ProtectedRoute>
               }
             />

@@ -1,0 +1,158 @@
+name: CD
+
+# Runs after a successful CI run on main, or manually via workflow_dispatch.
+# The deploy job is gated: nothing runs until a target is explicitly configured
+# with the DEPLOY_ENABLED variable, the deploy secrets, and a GitHub
+# environment (staging / production). See docs/CI_CD.md.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cd-${{ github.event.workflow_run.head_branch || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Verify deployment gate
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+      environment: ${{ steps.gate.outputs.environment }}
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - name: Check CI result and deployment configuration
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          CI_EVENT: ${{ github.event.workflow_run.event }}
+          CI_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_ENV: ${{ inputs.environment }}
+          DEPLOY_ENABLED_VAR: ${{ vars.DEPLOY_ENABLED }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_COMMAND: ${{ secrets.DEPLOY_COMMAND }}
+        run: |
+          set -euo pipefail
+          environment="${INPUT_ENV:-production}"
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            sha="${{ github.sha }}"
+          else
+            sha="$CI_SHA"
+            if [ "$CI_CONCLUSION" != "success" ]; then
+              echo "::notice title=CD skipped::CI concluded '$CI_CONCLUSION' (not success); deployment skipped."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$CI_EVENT" != "push" ] && [ "$CI_EVENT" != "workflow_dispatch" ]; then
+              echo "::notice title=CD skipped::CI was triggered by '$CI_EVENT', not a main push or manual run; deployment skipped."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$CI_BRANCH" != "main" ]; then
+              echo "::notice title=CD skipped::CI ran on branch '$CI_BRANCH', not main; deployment skipped."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [ -z "$sha" ]; then
+            echo "::error title=Missing commit::Could not determine the commit SHA to deploy."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          missing=""
+          [ "$DEPLOY_ENABLED_VAR" = "true" ] || missing="$missing vars.DEPLOY_ENABLED=true"
+          [ -n "$DEPLOY_HOST" ] || missing="$missing secrets.DEPLOY_HOST"
+          [ -n "$DEPLOY_USER" ] || missing="$missing secrets.DEPLOY_USER"
+          [ -n "$DEPLOY_SSH_KEY" ] || missing="$missing secrets.DEPLOY_SSH_KEY"
+          [ -n "$DEPLOY_COMMAND" ] || missing="$missing secrets.DEPLOY_COMMAND"
+
+          if [ -n "$missing" ]; then
+            echo "::notice title=Deployment target not configured::Missing:$missing. The deploy job is skipped (not reported as successful). See docs/CI_CD.md."
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "Manual deployment requested but the deployment target is not configured. Missing:$missing" >&2
+              exit 1
+            fi
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy to ${{ needs.preflight.outputs.environment }}
+    needs: preflight
+    if: needs.preflight.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    # Configure required reviewers on this environment in GitHub settings.
+    environment: ${{ needs.preflight.outputs.environment }}
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+
+      - name: Run configured deployment command over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_COMMAND: ${{ secrets.DEPLOY_COMMAND }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          else
+            ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" > "$HOME/.ssh/known_hosts"
+            echo "::warning title=SSH host key::DEPLOY_KNOWN_HOSTS is not set; host key was learned with ssh-keyscan. Set the secret for strict verification."
+          fi
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+          # Send variables over the encrypted SSH stdin (kept off the process list).
+          {
+            printf 'export DEPLOY_SHA=%q\n' "$DEPLOY_SHA"
+            printf 'export DEPLOY_COMMAND=%q\n' "$DEPLOY_COMMAND"
+            cat <<'REMOTE'
+          set -euo pipefail
+          echo "Deploying commit $DEPLOY_SHA"
+          # The repository owner defines DEPLOY_COMMAND: fetch/reset to $DEPLOY_SHA,
+          # build, and restart the service on the target host.
+          bash -euo pipefail -c "$DEPLOY_COMMAND"
+          echo "Deployment command completed for $DEPLOY_SHA"
+          REMOTE
+          } > "$RUNNER_TEMP/remote-deploy.sh"
+
+          ssh -i "$HOME/.ssh/deploy_key" -p "$DEPLOY_PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" 'bash -s' < "$RUNNER_TEMP/remote-deploy.sh"

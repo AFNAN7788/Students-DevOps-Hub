@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: "20"
+
+jobs:
+  # Records the workflow start time so the summary can report a real duration.
+  start:
+    name: Record start time
+    runs-on: ubuntu-latest
+    outputs:
+      started_at: ${{ steps.clock.outputs.started_at }}
+      started_epoch: ${{ steps.clock.outputs.started_epoch }}
+    steps:
+      - name: Read clock
+        id: clock
+        run: |
+          echo "started_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          echo "started_epoch=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
+  frontend:
+    name: Frontend (lint, test if configured, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Frontend tests (only when a test script exists)
+        shell: bash
+        run: |
+          if node -e "const s=require('./package.json').scripts||{}; process.exit(s.test?0:1)"; then
+            npm test
+          else
+            echo "::notice title=Frontend tests not configured::No \"test\" script exists in frontend/package.json; frontend tests were skipped and are NOT reported as passing."
+          fi
+      - name: Build frontend
+        run: npm run build
+      - name: Upload frontend build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 14
+          if-no-files-found: error
+
+  backend:
+    name: Backend (prisma, syntax, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+      - name: Generate Prisma client
+        env:
+          DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci?schema=public"
+          DIRECT_URL: "postgresql://ci:ci@localhost:5432/ci?schema=public"
+        run: npm run build
+      - name: Validate Prisma schema
+        env:
+          DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci?schema=public"
+          DIRECT_URL: "postgresql://ci:ci@localhost:5432/ci?schema=public"
+        run: npx prisma validate
+      - name: Syntax check backend sources
+        shell: bash
+        run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
+      - name: Prepare test results directory
+        run: mkdir -p test-results
+      # Live integration suites skip themselves when Supabase secrets are absent.
+      - name: Run backend tests
+        id: tests
+        env:
+          DATABASE_URL: ""
+          DIRECT_URL: ""
+        continue-on-error: true
+        run: npm test -- --ci --json --outputFile=test-results/jest.json
+      - name: Summarize test results
+        if: always()
+        run: node scripts/summarize-jest.mjs test-results/jest.json test-results/summary.json
+      - name: Upload test report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            backend/test-results/summary.json
+            backend/test-results/jest.json
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Fail when backend tests fail
+        if: steps.tests.outcome != 'success'
+        run: |
+          echo "Backend tests did not pass (outcome: ${{ steps.tests.outcome }})." >&2
+          exit 1
+
+  ci-summary:
+    name: CI summary
+    needs: [start, frontend, backend]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compute result and metadata
+        id: meta
+        env:
+          STARTED_AT: ${{ needs.start.outputs.started_at }}
+          STARTED_EPOCH: ${{ needs.start.outputs.started_epoch }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+        run: |
+          set -euo pipefail
+          completed_epoch=$(date -u +%s)
+          completed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          duration=$((completed_epoch - STARTED_EPOCH))
+          if [ "$FRONTEND_RESULT" = "success" ] && [ "$BACKEND_RESULT" = "success" ]; then
+            status="success"
+          else
+            status="failure"
+          fi
+
+          cat > "$RUNNER_TEMP/ci-metadata.json" <<EOF
+          {
+            "repository": "${{ github.repository }}",
+            "workflow": "${{ github.workflow }}",
+            "workflow_run_id": "${{ github.run_id }}",
+            "workflow_run_attempt": "${{ github.run_attempt }}",
+            "event": "${{ github.event_name }}",
+            "ref": "${{ github.ref }}",
+            "branch": "${{ github.ref_name }}",
+            "commit_sha": "${{ github.sha }}",
+            "started_at": "$STARTED_AT",
+            "completed_at": "$completed_at",
+            "duration_seconds": $duration,
+            "status": "$status",
+            "jobs": {
+              "frontend": "$FRONTEND_RESULT",
+              "backend": "$BACKEND_RESULT"
+            }
+          }
+          EOF
+
+          {
+            echo "## CI run summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Repository | \`${{ github.repository }}\` |"
+            echo "| Workflow run | ${{ github.run_id }} (attempt ${{ github.run_attempt }}) |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Branch | \`${{ github.ref_name }}\` |"
+            echo "| Started | $STARTED_AT |"
+            echo "| Completed | $completed_at |"
+            echo "| Duration | ${duration}s |"
+            echo "| Frontend | $FRONTEND_RESULT |"
+            echo "| Backend | $BACKEND_RESULT |"
+            echo "| Status | **$status** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$status" != "success" ]; then
+            echo "One or more CI jobs failed." >&2
+            exit 1
+          fi
+
+      - name: Upload CI run metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-run-metadata
+          path: ${{ runner.temp }}/ci-metadata.json
+          retention-days: 14
+          if-no-files-found: warn

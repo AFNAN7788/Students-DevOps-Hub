@@ -24,7 +24,41 @@ model User {
 
   projects   Project[]
 
+  github_connection  GithubConnection?
+  github_oauth_states GithubOAuthState[]
+
   @@index([email])
+}
+
+// One GitHub OAuth connection per app user. access_token is stored encrypted
+// (AES-256-GCM) and is never exposed through the API.
+model GithubConnection {
+  id           String   @id @default(uuid())
+  user_id      String   @unique
+  user         User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  github_id    String?
+  login        String
+  name         String?
+  avatar_url   String?
+  html_url     String?
+  access_token String
+  scopes       String?
+
+  connected_at DateTime @default(now())
+  updated_at   DateTime @updatedAt
+}
+
+// Short-lived, single-use OAuth state values (CSRF protection for the callback).
+model GithubOAuthState {
+  state      String   @id
+  user_id    String
+  user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  created_at DateTime @default(now())
+  expires_at DateTime
+
+  @@index([user_id])
+  @@index([expires_at])
 }
 
 model Project {
@@ -59,25 +93,52 @@ model PipelineRun {
   id            String   @id @default(uuid())
   project_id    String
   project       Project  @relation(fields: [project_id], references: [id], onDelete: Cascade)
-  github_run_id String?  @unique                 // GitHub Actions run id
+  github_run_id String?                         // GitHub Actions run id
+  workflow_name String?
+  workflow_id   String?
+  run_number    Int?
+  run_attempt   Int?
   ref           String?                         // git ref / branch
   commit_sha    String?
   commit_msg    String?
-  status        String  @default("pending")   // pending | running | success | failed | cancelled
+  status        String  @default("pending")   // pending | running | success | failed | cancelled | skipped
+  conclusion    String?                         // raw GitHub conclusion (success, failure, cancelled, skipped...)
+  event         String?                         // GitHub event: push, pull_request, workflow_dispatch...
   trigger       String  @default("manual")    // manual | push | schedule | webhook
+  repository_full_name String?                  // owner/repo reference for the run
   started_at    DateTime?
   finished_at   DateTime?
   duration_ms   Int?
   logs_url      String?
   workflow_url  String?
   created_at    DateTime @default(now())
+  updated_at    DateTime @default(now()) @updatedAt
 
   test_reports  TestReport[]
   deployments   Deployment[]
 
+  @@unique([project_id, github_run_id])
   @@index([project_id])
+  @@index([project_id, created_at])
   @@index([status])
+  @@index([conclusion])
   @@index([github_run_id])
+}
+
+// One row per GitHub webhook delivery. The delivery id is the primary key so a
+// re-delivered event is acknowledged but never processed twice.
+model GithubWebhookDelivery {
+  id           String    @id                        // X-GitHub-Delivery
+  event        String                               // X-GitHub-Event
+  action       String?
+  repository   String?
+  status       String    @default("processing")     // processing | processed | ignored | failed
+  error        String?
+  received_at  DateTime  @default(now())
+  processed_at DateTime?
+
+  @@index([event])
+  @@index([received_at])
 }
 
 model TestReport {

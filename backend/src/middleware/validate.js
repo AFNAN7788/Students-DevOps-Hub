@@ -104,7 +104,36 @@ export const schemas = {
   pipelineQuery: Joi.object({
     page: Joi.number().integer().min(1).default(1),
     limit: Joi.number().integer().min(1).max(50).default(20),
-    status: Joi.string().valid("pending", "running", "success", "failed", "cancelled").optional(),
+    projectId: Joi.string().uuid({ version: ["uuidv4", "uuidv5"] }).optional(),
+    status: Joi.string()
+      .valid("pending", "running", "success", "failed", "cancelled", "skipped")
+      .optional(),
+    conclusion: Joi.string().max(50).optional(),
+    branch: Joi.string().max(200).optional(),
+  }),
+
+  syncPipelines: Joi.object({
+    projectId: Joi.string().uuid({ version: ["uuidv4", "uuidv5"] }).optional(),
+  }),
+
+  githubRepoSchema: Joi.object({
+    owner: Joi.string()
+      .max(100)
+      .pattern(/^[A-Za-z0-9_.-]+$/)
+      .required(),
+    repo: Joi.string()
+      .max(100)
+      .pattern(/^[A-Za-z0-9_.-]+$/)
+      .required(),
+  }),
+
+  githubRunsQuery: Joi.object({
+    branch: Joi.string().max(200).optional(),
+    status: Joi.string()
+      .valid("queued", "in_progress", "completed", "requested", "waiting", "pending")
+      .optional(),
+    per_page: Joi.number().integer().min(1).max(50).default(20),
+    page: Joi.number().integer().min(1).max(100).default(1),
   }),
 
   deploymentQuery: Joi.object({

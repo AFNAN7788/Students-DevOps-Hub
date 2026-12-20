@@ -9,6 +9,8 @@ import { globalErrorHandler, notFound, sendSuccess, sendError } from "./utils/er
 import authRoutes from "./routes/auth.js";
 import profileRoutes from "./routes/profile.js";
 import projectRoutes from "./routes/projects.js";
+import githubRoutes from "./routes/github.js";
+import pipelineRoutes from "./routes/pipelines.js";
 
 dotenv.config();
 
@@ -43,7 +45,16 @@ app.use(
 );
 
 app.use(morgan("dev"));
-app.use(express.json({ limit: "1mb" }));
+// Keep the exact raw bytes on req.rawBody — GitHub webhook signatures are
+// computed over the raw request body, not over re-serialized JSON.
+app.use(
+  express.json({
+    limit: "1mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true }));
 
 // Health check (public — no auth needed)
@@ -71,6 +82,8 @@ app.get("/api/health", async (_req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/profile", profileRoutes);
 app.use("/api/projects", projectRoutes);
+app.use("/api/pipelines", pipelineRoutes);
+app.use("/api/github", githubRoutes);
 
 // 404 + error handlers
 app.use(notFound);
