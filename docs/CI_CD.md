@@ -24,9 +24,10 @@ Triggers: `push` to `main`, `pull_request` targeting `main`, and manual
 | Job | What it does |
 | --- | --- |
 | `start` | Records the UTC start time used by the CI summary metadata |
-| `frontend` | Node 20, `npm ci`, `npm run lint`, runs `npm test` only if a `test` script exists (currently none — skipped with a visible notice, never reported as passing), `npm run build`, uploads `frontend-dist` artifact |
-| `backend` | Node 20, `npm ci`, `npm run build` (`prisma generate`), `npx prisma validate` with a dummy CI URL, `node --check` on every `src/**/*.js`, `npm test -- --ci --json --outputFile=test-results/jest.json`, writes `test-results/summary.json` via `backend/scripts/summarize-jest.mjs`, uploads the `test-reports` artifact, then fails the job if tests failed |
-| `ci-summary` | Computes the real overall result/duration, writes a GitHub Step Summary and uploads `ci-run-metadata` (`ci-metadata.json`) |
+| `frontend` | Node 22, `npm ci`, `npm run lint`, runs `npm test` only if a `test` script exists (currently none — skipped with a visible notice, never reported as passing), `npm run build`, uploads `frontend-dist` artifact |
+| `backend` | Node 22, `npm ci`, `npm run build` (`prisma generate`), `npx prisma validate` with a dummy CI URL, `node --check` on every `src/**/*.js`, `npm test -- --ci --json --outputFile=test-results/jest.json`, writes `test-results/summary.json` via `backend/scripts/summarize-jest.mjs`, uploads the `test-reports` artifact, then fails the job if tests failed |
+| `docker` | Validates `docker-compose.yml` (`cp .env.example .env && docker compose config --quiet`) and builds the backend + frontend Docker images tagged with the commit SHA (frontend built with `VITE_API_BASE=/api`). No images are pushed from CI |
+| `ci-summary` | Computes the real overall result/duration from frontend + backend + docker jobs, writes a GitHub Step Summary and uploads `ci-run-metadata` (`ci-metadata.json`) |
 
 Details:
 
@@ -43,7 +44,7 @@ Details:
   the test step's `env:` block.
 - **Frontend tests:** `frontend/package.json` has no `test` script yet; the
   workflow only runs tests when one is added.
-- Permissions are minimal (`contents: read`, `actions: read`).
+- CI permissions are minimal (`contents: read`, `actions: read`). In CD, `packages: write` is granted only to the optional `publish` job when registry image push is configured.
 
 ### `.github/workflows/cd.yml`
 
@@ -57,19 +58,38 @@ Gate logic in the `preflight` job:
 
 1. For `workflow_run` events: refuses to continue unless CI concluded
    `success`, was triggered by a `push` (or manual CI dispatch), and ran on
-   `main`. Otherwise the deploy job is skipped with a notice.
+   `main`. Otherwise deployment/image publishing is skipped with a notice.
+   Because CI includes the `docker` build-validation job, CI `success` means
+   Docker Compose config + both image builds passed too.
 2. For manual dispatch on any unconfigured target: fails loudly with the list
    of missing configuration.
-3. Requires ALL of:
+3. Registry publishing is opt-in: only when repository variable
+   `CONTAINER_REGISTRY` is set AND secrets `REGISTRY_USERNAME` +
+   `REGISTRY_PASSWORD` exist does the `publish` job build/push images.
+   Otherwise it is skipped with a notice (never faked).
+4. Deployment requires ALL of:
    - Repository variable `DEPLOY_ENABLED` = `true`
    - Repository/environment secrets `DEPLOY_HOST`, `DEPLOY_USER`,
      `DEPLOY_SSH_KEY`, `DEPLOY_COMMAND`
-4. Only when all are present does `deploy` run (in the GitHub Environment
-   named `staging` or `production`, so required reviewers can be configured).
+5. `deploy` runs only when the deploy gate is enabled and, if a registry was
+   selected, the `publish` job succeeded (so deployment happens only after
+   both CI + Docker build validation). It runs in the GitHub Environment named
+   `staging` or `production`, so required reviewers can be configured.
 
-Deployment mechanism: the deploy job checks out the exact CI commit SHA and
-runs the owner-defined `DEPLOY_COMMAND` on `DEPLOY_HOST` over SSH as
-`DEPLOY_USER` using `DEPLOY_SSH_KEY`. Optional:
+Jobs:
+
+- `publish` (when registry configured): checks out the exact commit, logs in to
+  the selected registry, builds and pushes `student-devops-hub-backend` and
+  `student-devops-hub-frontend` tagged with the full commit SHA and `latest`.
+  Requires `packages: write` only on this job. Image names:
+  `<CONTAINER_REGISTRY>/student-devops-hub-backend:<sha>` and
+  `<CONTAINER_REGISTRY>/student-devops-hub-frontend:<sha>`
+  (e.g. `CONTAINER_REGISTRY=ghcr.io/<owner>`).
+- `deploy`: checks out the exact CI commit SHA and runs the owner-defined
+  `DEPLOY_COMMAND` on `DEPLOY_HOST` over SSH as `DEPLOY_USER` using
+  `DEPLOY_SSH_KEY`. When images were published, the remote command also
+  receives `$BACKEND_IMAGE` and `$FRONTEND_IMAGE` (full SHA tags) plus
+  `$DEPLOY_SHA`.
 
 | Name | Type | Purpose |
 | --- | --- | --- |
@@ -77,12 +97,37 @@ runs the owner-defined `DEPLOY_COMMAND` on `DEPLOY_HOST` over SSH as
 | `DEPLOY_HOST` | secret | SSH host / IP of the server or VM |
 | `DEPLOY_USER` | secret | SSH user |
 | `DEPLOY_SSH_KEY` | secret | Private SSH key (PEM/OpenSSH) |
-| `DEPLOY_COMMAND` | secret | Shell command run on the host; receives `$DEPLOY_SHA` |
+| `DEPLOY_COMMAND` | secret | Shell command run on the host; receives `$DEPLOY_SHA` (and image vars when published) |
 | `DEPLOY_KNOWN_HOSTS` | secret (optional) | Pinned `known_hosts` entry for strict host key checking |
 | `DEPLOY_PORT` | variable (optional) | SSH port, default `22` |
+| `CONTAINER_REGISTRY` | variable (optional) | Registry/namespace prefix, e.g. `ghcr.io/<owner>`; publishing is enabled only with both registry secrets |
+| `REGISTRY_USERNAME` | secret (optional) | Registry username (e.g. GitHub username for GHCR) |
+| `REGISTRY_PASSWORD` | secret (optional) | Registry password/PAT with package write permission |
 
-Example `DEPLOY_COMMAND` (adjust to the chosen provider; this is a template,
-not something this repository has run):
+Example `DEPLOY_COMMAND` for a VPS running Docker Compose (adjust to the chosen
+provider; this is a template, not something this repository has run):
+
+```bash
+set -euo pipefail
+cd /opt/student-devops-hub
+git fetch origin main
+git checkout --detach "$DEPLOY_SHA"
+
+if [ -n "${BACKEND_IMAGE:-}" ] && [ -n "${FRONTEND_IMAGE:-}" ]; then
+  # Images were published by the CD publish job; tags are the exact SHA.
+  docker compose pull backend frontend
+  docker compose up -d --remove-orphans
+else
+  # No registry configured: build images from the checked-out commit on the host.
+  docker compose up -d --build --remove-orphans
+fi
+
+# Apply additive Prisma migrations using the new backend image.
+docker compose run --rm backend npx prisma migrate deploy
+docker compose ps
+```
+
+Alternative (non-Docker) example, still supported by the same deploy job:
 
 ```bash
 set -euo pipefail
@@ -101,16 +146,26 @@ sent over SSH stdin rather than as command-line arguments.
 
 ### Configuring deployment later
 
-1. Choose the hosting target (e.g. a VPS/VM with SSH, or replace the deploy
-   job with a provider-specific step such as AWS ECS, Azure App Service,
-   Render, Railway, etc.).
+1. Choose the hosting target: a Docker-capable Linux VPS/VM with SSH and a
+   reverse proxy (Caddy/Nginx/Traefik) for HTTPS is recommended. See the
+   Docker & production deployment section in `README.md`.
 2. Create GitHub Environment(s) `staging` and/or `production`, add required
    reviewers/protection rules, and add secrets/variables there (or at repo
    level).
-3. Set `DEPLOY_ENABLED=true` only when ready.
-4. Push to `main`; CI must pass before CD preflight allows deployment.
-5. Verify the first deployment manually and update this document with the
+3. Optionally select a registry: set variable `CONTAINER_REGISTRY` and secrets
+   `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` (e.g. GHCR with a PAT that has
+   `write:packages`). If selected, the server must be logged in if the package
+   is private.
+4. Set `DEPLOY_ENABLED=true` only when ready.
+5. Push to `main`; CI (including Docker validation) must pass before CD allows
+   publishing/deployment.
+6. Verify the first deployment manually and update this document with the
    actual provider-specific details.
+
+**Current state:** no VPS/hosting account, domain, or registry credentials are
+configured in this repository, so `publish` and `deploy` remain skipped. Local
+Docker build + Compose runtime was verified (see README), but no public
+deployment has been performed.
 
 ---
 

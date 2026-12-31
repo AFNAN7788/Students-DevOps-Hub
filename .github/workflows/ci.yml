@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  NODE_VERSION: "20"
+  NODE_VERSION: "22"
 
 jobs:
   # Records the workflow start time so the summary can report a real duration.
@@ -129,9 +129,38 @@ jobs:
           echo "Backend tests did not pass (outcome: ${{ steps.tests.outcome }})." >&2
           exit 1
 
+  docker:
+    name: Docker (compose config + image builds)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Validate Docker Compose configuration
+        run: |
+          set -euo pipefail
+          # Use the committed example env (placeholder values only); real
+          # secrets are never part of the CI config validation.
+          cp .env.example .env
+          docker compose config --quiet
+      - name: Build backend Docker image
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            -t "student-devops-hub-backend:${GITHUB_SHA}" \
+            -t student-devops-hub-backend:ci \
+            ./backend
+      - name: Build frontend Docker image
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            --build-arg VITE_API_BASE=/api \
+            -t "student-devops-hub-frontend:${GITHUB_SHA}" \
+            -t student-devops-hub-frontend:ci \
+            ./frontend
+
   ci-summary:
     name: CI summary
-    needs: [start, frontend, backend]
+    needs: [start, frontend, backend, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -142,12 +171,13 @@ jobs:
           STARTED_EPOCH: ${{ needs.start.outputs.started_epoch }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
         run: |
           set -euo pipefail
           completed_epoch=$(date -u +%s)
           completed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
           duration=$((completed_epoch - STARTED_EPOCH))
-          if [ "$FRONTEND_RESULT" = "success" ] && [ "$BACKEND_RESULT" = "success" ]; then
+          if [ "$FRONTEND_RESULT" = "success" ] && [ "$BACKEND_RESULT" = "success" ] && [ "$DOCKER_RESULT" = "success" ]; then
             status="success"
           else
             status="failure"
@@ -169,7 +199,8 @@ jobs:
             "status": "$status",
             "jobs": {
               "frontend": "$FRONTEND_RESULT",
-              "backend": "$BACKEND_RESULT"
+              "backend": "$BACKEND_RESULT",
+              "docker": "$DOCKER_RESULT"
             }
           }
           EOF
@@ -188,6 +219,7 @@ jobs:
             echo "| Duration | ${duration}s |"
             echo "| Frontend | $FRONTEND_RESULT |"
             echo "| Backend | $BACKEND_RESULT |"
+            echo "| Docker | $DOCKER_RESULT |"
             echo "| Status | **$status** |"
           } >> "$GITHUB_STEP_SUMMARY"
 

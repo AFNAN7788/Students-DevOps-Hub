@@ -1,0 +1,13 @@
+node_modules
+.env
+.env.*
+!.env.example
+tests
+coverage
+test-results
+*.log
+.git
+.gitignore
+README*
+Dockerfile
+.dockerignore

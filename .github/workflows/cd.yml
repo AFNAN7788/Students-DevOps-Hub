@@ -36,6 +36,10 @@ jobs:
       enabled: ${{ steps.gate.outputs.enabled }}
       environment: ${{ steps.gate.outputs.environment }}
       sha: ${{ steps.gate.outputs.sha }}
+      publish: ${{ steps.gate.outputs.publish }}
+      container_registry: ${{ steps.gate.outputs.container_registry }}
+      backend_image: ${{ steps.gate.outputs.backend_image }}
+      frontend_image: ${{ steps.gate.outputs.frontend_image }}
     steps:
       - name: Check CI result and deployment configuration
         id: gate
@@ -51,10 +55,17 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_COMMAND: ${{ secrets.DEPLOY_COMMAND }}
+          CONTAINER_REGISTRY_VAR: ${{ vars.CONTAINER_REGISTRY }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
           environment="${INPUT_ENV:-production}"
           echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "container_registry=" >> "$GITHUB_OUTPUT"
+          echo "backend_image=" >> "$GITHUB_OUTPUT"
+          echo "frontend_image=" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             sha="${{ github.sha }}"
@@ -83,6 +94,18 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+          # Container registry integration is opt-in: only when a registry is
+          # selected via vars.CONTAINER_REGISTRY and its credentials exist.
+          if [ -n "$CONTAINER_REGISTRY_VAR" ] && [ -n "$REGISTRY_USERNAME" ] && [ -n "$REGISTRY_PASSWORD" ]; then
+            registry_prefix="${CONTAINER_REGISTRY_VAR%/}"
+            echo "container_registry=$registry_prefix" >> "$GITHUB_OUTPUT"
+            echo "backend_image=$registry_prefix/student-devops-hub-backend:$sha" >> "$GITHUB_OUTPUT"
+            echo "frontend_image=$registry_prefix/student-devops-hub-frontend:$sha" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$CONTAINER_REGISTRY_VAR" ]; then
+            echo "::notice title=Container registry not configured completely::vars.CONTAINER_REGISTRY is set but secrets.REGISTRY_USERNAME and/or secrets.REGISTRY_PASSWORD are missing; images will not be pushed."
+          fi
+
           missing=""
           [ "$DEPLOY_ENABLED_VAR" = "true" ] || missing="$missing vars.DEPLOY_ENABLED=true"
           [ -n "$DEPLOY_HOST" ] || missing="$missing secrets.DEPLOY_HOST"
@@ -102,10 +125,66 @@ jobs:
 
           echo "enabled=true" >> "$GITHUB_OUTPUT"
 
+  publish:
+    name: Build and push Docker images
+    needs: preflight
+    if: needs.preflight.result == 'success' && needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+
+      - name: Log in to container registry
+        env:
+          CONTAINER_REGISTRY: ${{ needs.preflight.outputs.container_registry }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          registry_host="${CONTAINER_REGISTRY%%/*}"
+          printf '%s' "$REGISTRY_PASSWORD" | docker login "$registry_host" -u "$REGISTRY_USERNAME" --password-stdin
+
+      - name: Build and push backend image
+        env:
+          BACKEND_IMAGE: ${{ needs.preflight.outputs.backend_image }}
+          REVISION: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          latest="${BACKEND_IMAGE%:*}:latest"
+          docker build --pull \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            -t "$BACKEND_IMAGE" -t "$latest" ./backend
+          docker push "$BACKEND_IMAGE"
+          docker push "$latest"
+
+      - name: Build and push frontend image
+        env:
+          FRONTEND_IMAGE: ${{ needs.preflight.outputs.frontend_image }}
+          REVISION: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          latest="${FRONTEND_IMAGE%:*}:latest"
+          docker build --pull \
+            --build-arg VITE_API_BASE=/api \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            -t "$FRONTEND_IMAGE" -t "$latest" ./frontend
+          docker push "$FRONTEND_IMAGE"
+          docker push "$latest"
+
   deploy:
     name: Deploy to ${{ needs.preflight.outputs.environment }}
-    needs: preflight
-    if: needs.preflight.outputs.enabled == 'true'
+    needs: [preflight, publish]
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.enabled == 'true' &&
+      (needs.preflight.outputs.publish != 'true' || needs.publish.result == 'success')
     runs-on: ubuntu-latest
     # Configure required reviewers on this environment in GitHub settings.
     environment: ${{ needs.preflight.outputs.environment }}
@@ -125,6 +204,8 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
           DEPLOY_SHA: ${{ needs.preflight.outputs.sha }}
+          BACKEND_IMAGE: ${{ needs.preflight.outputs.backend_image }}
+          FRONTEND_IMAGE: ${{ needs.preflight.outputs.frontend_image }}
         run: |
           set -euo pipefail
           install -d -m 700 "$HOME/.ssh"
@@ -143,11 +224,17 @@ jobs:
           {
             printf 'export DEPLOY_SHA=%q\n' "$DEPLOY_SHA"
             printf 'export DEPLOY_COMMAND=%q\n' "$DEPLOY_COMMAND"
+            if [ -n "${BACKEND_IMAGE:-}" ]; then
+              printf 'export BACKEND_IMAGE=%q\n' "$BACKEND_IMAGE"
+            fi
+            if [ -n "${FRONTEND_IMAGE:-}" ]; then
+              printf 'export FRONTEND_IMAGE=%q\n' "$FRONTEND_IMAGE"
+            fi
             cat <<'REMOTE'
           set -euo pipefail
           echo "Deploying commit $DEPLOY_SHA"
           # The repository owner defines DEPLOY_COMMAND: fetch/reset to $DEPLOY_SHA,
-          # build, and restart the service on the target host.
+          # pull/build the images, and restart the services on the target host.
           bash -euo pipefail -c "$DEPLOY_COMMAND"
           echo "Deployment command completed for $DEPLOY_SHA"
           REMOTE

@@ -4,19 +4,24 @@ A modern SaaS dashboard where students register software projects and monitor CI
 
 ## Architecture
 
-- **Frontend**: React 18 + Vite, Tailwind CSS, React Router 6, Lucide React, Axios
-- **Backend**: Node.js 18+ (ESM), Express 4, Prisma 5 ORM, Supabase PostgreSQL, Supabase Auth (`@supabase/supabase-js`)
-- **Layout**: Separate `frontend/` and `backend/` folders
+- **Frontend**: React 18 + Vite, Tailwind CSS, React Router 6, Lucide React, Axios; served by Nginx in Docker
+- **Backend**: Node.js 22 LTS in Docker (ESM), Express 4, Prisma 5 ORM, Supabase PostgreSQL, Supabase Auth (`@supabase/supabase-js`)
+- **Containers**: Docker multi-stage images + root `docker-compose.yml` (frontend Nginx proxies `/api` to the internal backend service)
+- **Layout**: Separate `frontend/` and `backend/` folders, plus Docker files at the root and per app
 
 ```
 Students-DevOps-Hub/
 ├── .github/workflows/
-│   ├── ci.yml                            # CI: frontend lint/build, backend prisma/syntax/tests + report artifacts
-│   └── cd.yml                            # CD: gated on successful CI; deploy skipped until target is configured
+│   ├── ci.yml                            # CI: frontend lint/build, backend prisma/syntax/tests, Docker compose + image builds
+│   └── cd.yml                            # CD: gated on successful CI; optional registry publish + SSH Docker deploy
 ├── docs/CI_CD.md                         # CI/CD, webhook, deployment setup and limitations
+├── docker-compose.yml                    # frontend + backend services, health checks, internal network
+├── .env.example                          # Docker Compose env template (copy to .env at repo root)
 ├── backend/
+│   ├── Dockerfile                        # Node 22 multi-stage production image (Prisma Client, no dev deps)
+│   ├── .dockerignore
 │   ├── package.json
-│   ├── .env.example                      # copy to .env and fill in Supabase/GitHub credentials
+│   ├── .env.example                      # local dev env template (copy to backend/.env)
 │   ├── prisma/
 │   │   ├── schema.prisma                 # User / Project / PipelineRun / TestReport / Deployment / GithubConnection / GithubOAuthState / GithubWebhookDelivery
 │   │   ├── migrations/                   # SQL migrations (apply with prisma migrate deploy)
@@ -42,8 +47,11 @@ Students-DevOps-Hub/
 │       ├── pipelines.test.js             # offline: run/status mapping, test summary/zip, webhook signature + route guards
 │       └── pipelines.integration.test.js # live: signed webhooks, dedupe, ownership isolation, sync, test reports
 ├── frontend/
+│   ├── Dockerfile                        # Node 22 Vite build → Nginx production image
+│   ├── nginx.conf                        # SPA fallback, security headers, /api reverse proxy
+│   ├── .dockerignore
 │   ├── package.json
-│   ├── .env.example                      # VITE_API_BASE=http://localhost:3000/api
+│   ├── .env.example                      # VITE_API_BASE (local dev vs Docker)
 │   ├── vite.config.js, tailwind.config.js
 │   └── src/
 │       ├── App.jsx                       # route map + protected/public-only routes + error boundary
@@ -135,7 +143,7 @@ Full setup, deployment gate details, and limitations are in [`docs/CI_CD.md`](do
 
 **GitHub Actions workflows**
 
-- `.github/workflows/ci.yml` — push/PR to `main` + manual dispatch; Node 20. Runs frontend `npm ci` → `npm run lint` → optional test script (logged as skipped when absent) → `npm run build` and uploads `frontend-dist`; backend `npm ci` → `prisma generate` → `prisma validate` → `node --check` → Jest with `test-reports` summary artifact; final summary job writes `ci-metadata.json`.
+- `.github/workflows/ci.yml` — push/PR to `main` + manual dispatch; Node 22. Runs frontend `npm ci` → `npm run lint` → optional test script (logged as skipped when absent) → `npm run build` and uploads `frontend-dist`; backend `npm ci` → `prisma generate` → `prisma validate` → `node --check` → Jest with `test-reports` summary artifact; plus a `docker` job that validates `docker compose config` and builds both images (Phase 3); final summary job writes `ci-metadata.json`.
 - `.github/workflows/cd.yml` — triggered by a completed `CI` run on `main` or manual dispatch. Preflight verifies CI succeeded from a main push/manual run, then requires `vars.DEPLOY_ENABLED=true` plus `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_COMMAND` (optional `DEPLOY_KNOWN_HOSTS` secret, `DEPLOY_PORT` variable). Without a configured hosting target the deploy job is skipped with a notice — **no deployment has been executed yet** and no fake deployment is shown.
 
 **Backend webhook + pipeline APIs**
@@ -162,6 +170,266 @@ Full setup, deployment gate details, and limitations are in [`docs/CI_CD.md`](do
 2. In GitHub repo → *Settings → Webhooks*: Payload URL `https://<public-backend>/api/github/webhook` (use a cloudflared/ngrok tunnel for localhost:3000), content type `application/json`, same secret, event "Workflow runs" (optionally "Workflow jobs"/"Pushes").
 3. Push workflows to `main`, connect GitHub OAuth, link a project's `repo_owner`/`repo_name`, run the workflow, then click Refresh or wait for the webhook.
 4. For CD later, choose a hosting provider and configure the deployment environment/secrets listed in `docs/CI_CD.md`.
+
+## Docker & production deployment (Phase 3)
+
+Phase 3 containerizes the existing frontend and backend without changing the
+application architecture. Supabase PostgreSQL remains the database (no local
+PostgreSQL container is created), Prisma remains the ORM, and Supabase Auth +
+GitHub OAuth/tokens stay on the backend only.
+
+### Docker installation requirements
+
+- **Docker Desktop** on Windows/macOS (with Linux containers enabled), or
+  **Docker Engine + Compose plugin v2** on Linux.
+- Docker Compose command is `docker compose` (v2).
+- ~4 GB free disk space for images/build cache.
+- Existing Supabase project + `backend/.env` values (or a production Supabase
+  project) and internet access.
+
+Check installation:
+
+```bash
+docker --version
+docker compose version
+docker info
+```
+
+### Docker architecture
+
+```
+Browser
+  │  http(s)://<host>:8080  (local)  or  https://<domain>  (production, via TLS proxy)
+  ▼
+┌──────────────────────────────┐      internal Docker network (sdh)      ┌──────────────────────────────┐
+│ frontend container           │      /api/* proxied by Nginx            │ backend container            │
+│ Nginx :80                    │ ──────────────────────────────────────► │ Node 22 + Express :3000      │
+│ - serves Vite dist (SPA)     │      http://backend:3000/api/...        │ - Prisma Client              │
+│ - React Router fallback      │                                         │ - Supabase Auth / GitHub API │
+│ - security headers + gzip    │                                         │ - webhook HMAC verification  │
+│ - /healthz                   │                                         │ - /api/health (DB SELECT 1)  │
+└──────────────────────────────┘                                         └──────────────┬───────────────┘
+                                                                                        │ TLS (DATABASE_URL)
+                                                                                        ▼
+                                                                           Supabase PostgreSQL + Supabase Auth
+```
+
+- Only the frontend port is published on the host; the backend is
+  `expose`-only on the private Compose network (`3000/tcp`, no host port).
+- The frontend is built with `VITE_API_BASE=/api`, so the browser calls the
+  same origin and Nginx forwards `/api/*` to `http://backend:3000`. Nginx
+  resolves `backend` at request time via Docker DNS (`resolver 127.0.0.11`),
+  so recreating the backend container with a new IP does not break the proxy.
+- Both services have health checks (`/api/health` for backend, `/healthz` for
+  frontend), `restart: unless-stopped`, log rotation, and no persistent
+  volumes (the app is stateless; data lives in Supabase).
+- Frontend image is multi-stage (`node:22-bookworm-slim` build →
+  `nginx:1.27-alpine` runtime). Backend image is multi-stage
+  (`node:22-bookworm-slim`, production deps only, Prisma Client generated at
+  build time, runs as non-root `node` user). Node 22+ is required because the
+  installed Supabase client uses native `WebSocket` for auth requests.
+
+### Environment setup (Docker Compose)
+
+Docker Compose reads a root `.env` file (gitignored). Local non-Docker dev
+still uses `backend/.env` and `frontend/.env`.
+
+```bash
+cp .env.example .env
+# edit .env and fill in the real values
+```
+
+Never commit `.env`; `.gitignore` ignores `.env`, `.env.*` (except
+`.env.example`), `node_modules/`, `dist/`, logs, and `backend/test-results/`.
+The frontend build only receives `VITE_API_BASE` (public `/api`), never
+Supabase service keys, database URLs, or GitHub secrets.
+
+Root `.env` variables:
+
+| Variable | Purpose / example |
+| --- | --- |
+| `CLIENT_URL` | Public frontend origin for CORS + password-reset links. Local Docker: `http://localhost:8080`; production: `https://your-domain` |
+| `BACKEND_URL` | Public API base used to build the GitHub OAuth callback. With the bundled Nginx proxy this is the same origin as `CLIENT_URL`; callback URL = `${BACKEND_URL}/api/github/callback` |
+| `FRONTEND_BIND` | Host interface for the frontend port; `127.0.0.1` (default, safe behind a local reverse proxy) or `0.0.0.0` to expose directly |
+| `FRONTEND_PORT` | Host port mapped to Nginx `80` (default `8080`) |
+| `VITE_API_BASE` | Build arg baked into the frontend; keep `/api` for the bundled Nginx proxy |
+| `NODE_ENV` / `PORT` | Forced inside Compose (`production`, `3000`) |
+| `DATABASE_URL` | Runtime Supabase PostgreSQL connection (session/transaction pooler with SSL) |
+| `DIRECT_URL` | Direct non-pooled connection used by Prisma migrations |
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY` | Supabase project URL + keys (service key stays server-side only) |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth App credentials |
+| `GITHUB_TOKEN_SECRET` | Random secret encrypting stored GitHub tokens (AES-256-GCM) |
+| `GITHUB_WEBHOOK_SECRET` | Shared HMAC-SHA256 secret matching GitHub repository webhook |
+| `BACKEND_IMAGE` / `FRONTEND_IMAGE` (optional) | Image overrides used by CD for registry-published SHA tags |
+
+### Build & run with Docker Compose
+
+From the repository root:
+
+```bash
+docker compose config           # validate compose + .env interpolation
+docker compose build            # build backend + frontend images
+docker compose up -d            # start in background
+docker compose ps               # STATUS should show both containers (healthy)
+docker compose logs -f backend  # or: docker compose logs -f
+```
+
+Open <http://localhost:8080>. Useful health URLs:
+
+- Frontend liveness: <http://localhost:8080/healthz> → `200 ok`
+- Backend + database via Nginx proxy: <http://localhost:8080/api/health> →
+  `200 { "success": true, "data": { "status": "ok", "database": "connected", ... } }`
+
+Other commands:
+
+```bash
+docker compose stop                 # stop without removing containers
+docker compose restart              # restart both services
+docker compose down                 # stop + remove containers/network (no volumes used)
+docker compose up -d --build        # rebuild after code changes
+docker compose up -d --force-recreate backend   # recreate only backend
+```
+
+Port conflicts: local dev servers on `5173`/`3000` do not conflict with the
+Docker default (`8080`), but if `8080` is busy set another `FRONTEND_PORT` in
+root `.env`. The backend has no host port, so host `3000` can still run the
+local dev backend if needed.
+
+### CI/CD integration (Phase 3)
+
+`.github/workflows/ci.yml` now has a `docker` job that:
+
+1. copies `.env.example` to `.env` (placeholder values only) and runs
+   `docker compose config --quiet`;
+2. builds the backend image tagged with `${GITHUB_SHA}` + `:ci`;
+3. builds the frontend image with `VITE_API_BASE=/api`, tagged with
+   `${GITHUB_SHA}` + `:ci`;
+4. is included in `ci-summary` (CI fails if Docker validation fails).
+
+`.github/workflows/cd.yml` keeps the Phase 2 gate and adds:
+
+- **Optional registry publishing** (`publish` job): only runs when repository
+  variable `CONTAINER_REGISTRY` (e.g. `ghcr.io/<owner>`) and secrets
+  `REGISTRY_USERNAME` + `REGISTRY_PASSWORD` exist. Builds and pushes
+  `<registry>/student-devops-hub-backend:<sha>` and
+  `<registry>/student-devops-hub-frontend:<sha>`, plus `:latest`. Requires
+  `packages: write` only on this job. Without registry config it is skipped
+  with a notice — nothing is faked.
+- **Deploy after Docker validation**: `deploy` runs only when CI (including
+  Docker build validation) succeeded and, if publishing was enabled, the
+  `publish` job succeeded. It still requires `DEPLOY_ENABLED=true` +
+  `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_COMMAND` (optional
+  `DEPLOY_KNOWN_HOSTS`, `DEPLOY_PORT`). The remote command receives
+  `DEPLOY_SHA`, plus `BACKEND_IMAGE`/`FRONTEND_IMAGE` when images were pushed.
+
+See [`docs/CI_CD.md`](docs/CI_CD.md) for the deploy command template. Until a
+server and those secrets are configured, CD skips deployment and the dashboard
+never shows a fake deployment.
+
+### Production deployment (Docker on a VPS)
+
+**Current status: not publicly deployed yet.** No hosting server/account,
+domain, or registry credentials are configured in this repository, so actual
+deployment is blocked on external infrastructure. The configuration below is
+ready to use once those are provided.
+
+Recommended target: a Docker-capable Linux VPS (Ubuntu 22.04/24.04 or similar)
+with SSH access, a domain pointing to its public IP, and Caddy or Nginx on the
+host for HTTPS. (Render/Railway/Fly.io or a cloud VM with Docker work too, but
+require their own credentials/setup.)
+
+1. **Provision the server** and install Docker Engine + Compose plugin.
+2. **DNS:** create an `A` (and `AAAA` if IPv6) record for your domain pointing
+   to the server IP. Open only ports `22`, `80`, `443` in the firewall.
+3. **Clone the repo** on the server, e.g. `/opt/student-devops-hub`.
+4. **Create root `.env`** from `.env.example` with production values:
+   - `CLIENT_URL=https://your-domain`
+   - `BACKEND_URL=https://your-domain`
+   - `FRONTEND_BIND=127.0.0.1`, `FRONTEND_PORT=8080`
+   - `VITE_API_BASE=/api`
+   - real `DATABASE_URL`, `DIRECT_URL`, `SUPABASE_*`, `GITHUB_*` values
+5. **Run migrations + start containers:**
+   ```bash
+   docker compose pull        # if using published images
+   docker compose run --rm backend npx prisma migrate deploy
+   docker compose up -d
+   docker compose ps
+   curl -fsS http://127.0.0.1:8080/api/health
+   ```
+   Existing development DB migrations are already applied; this step is for a
+   fresh production Supabase project (also apply `backend/prisma/sql/*.sql`
+   per the backend setup section).
+6. **HTTPS reverse proxy** (example with Caddy on the host):
+   ```caddyfile
+   your-domain.example {
+       encode zstd gzip
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+   Caddy obtains/renews Let's Encrypt certificates automatically. With Nginx,
+   terminate TLS and `proxy_pass http://127.0.0.1:8080;` with the usual
+   `X-Forwarded-*` headers.
+7. **Update external settings to the public URLs:**
+   - GitHub OAuth App → Authorization callback URL:
+     `https://your-domain/api/github/callback`; Homepage URL:
+     `https://your-domain`
+   - GitHub repository webhook → Payload URL:
+     `https://your-domain/api/github/webhook` (same
+     `GITHUB_WEBHOOK_SECRET`, content type `application/json`, event
+     `Workflow runs`). Ngrok is no longer needed once the app is deployed.
+   - Supabase Auth → Site URL / redirect allowlist:
+     `https://your-domain/**` (password reset uses
+     `${CLIENT_URL}/reset-password`).
+8. **Configure GitHub Actions CD** (repo Settings → Environments/Variables/
+   Secrets): create `production` (and optional `staging`) environment with
+   reviewers; set `DEPLOY_ENABLED=true`, `DEPLOY_HOST`, `DEPLOY_USER`,
+   `DEPLOY_SSH_KEY`, `DEPLOY_COMMAND`, optionally `DEPLOY_KNOWN_HOSTS` /
+   `DEPLOY_PORT`; optionally `CONTAINER_REGISTRY` + `REGISTRY_USERNAME` +
+   `REGISTRY_PASSWORD` for registry publishing. If the GHCR package is
+   private, log the server in once (`docker login ghcr.io`). Use the Docker
+   `DEPLOY_COMMAND` template in `docs/CI_CD.md`.
+9. **Verify after deployment:** `https://your-domain` loads, `/api/health`
+   reports `database: "connected"`, login works, GitHub OAuth connects,
+   webhook ping succeeds, a pushed commit completes CI → CD and updates the
+   dashboard.
+
+### Local Docker verification (executed 2026-12-31)
+
+- `docker compose config --quiet` → exit `0`
+- `docker compose build` → both images built successfully
+  (`student-devops-hub-backend:local`, `student-devops-hub-frontend:local`)
+- `docker compose up -d` → backend healthy (internal `3000/tcp` only),
+  frontend healthy (`127.0.0.1:8080->80/tcp`)
+- `GET http://localhost:8080/api/health` → `200`, `database: "connected"`
+  (backend → Supabase PostgreSQL via Prisma works)
+- `GET /healthz` → `200 ok`; `GET /` and deep SPA routes (`/login`,
+  `/dashboard`, `/pipelines/abc`, `/projects/new`) → `200` index fallback;
+  built JS asset → `200`
+- Protected API routes through the proxy (`/api/projects`, `/api/pipelines`,
+  `/api/github/status`) → `401 MISSING_TOKEN`; invalid login →
+  `401 INVALID_CREDENTIALS` (Supabase Auth reachable from the container)
+- Signed webhook `ping` through the proxy → `200`; invalid signature → `401
+  INVALID_WEBHOOK_SIGNATURE` (HMAC verification + database delivery write work)
+- `docker compose up -d --force-recreate backend` then proxy health → `200`;
+  `docker compose restart` then proxy health + `/login` → `200`
+- Image hygiene: backend has Prisma Client, no `.env`, no `jest`/`supertest`
+  dev deps; frontend has no `.env`; built bundle has no `localhost:3000`
+
+### Troubleshooting
+
+| Symptom | Check / fix |
+| --- | --- |
+| `docker: daemon not running` / pipe error | Start Docker Desktop (Windows) or `sudo systemctl start docker` (Linux); ensure Linux containers are selected |
+| `docker compose config` fails on `.env` | Create root `.env` from `.env.example`; `env_file: .env` must exist |
+| Backend unhealthy / `/api/health` returns `503` | Check `docker compose logs backend`; verify `DATABASE_URL` / `DIRECT_URL` (URL-encode special password characters) and Supabase network access |
+| Frontend shows `502 Bad Gateway` on `/api` | Backend not healthy yet: `docker compose ps`, `docker compose logs backend`; wait for backend health then retry |
+| Auth endpoints return `500` with "native WebSocket not found" | Use Node 22+ images (already set in `backend/Dockerfile`/`frontend/Dockerfile`); rebuild after Dockerfile changes |
+| Browser network calls go to `localhost:3000` | Rebuild frontend: `docker compose build --no-cache frontend`; ensure build arg `VITE_API_BASE=/api` and root `.env` has `VITE_API_BASE=/api` |
+| Port already in use | Change `FRONTEND_PORT` in root `.env` or stop the conflicting process |
+| OAuth redirect mismatch / webhook 404 | `BACKEND_URL` must be the public origin; GitHub OAuth callback = `${BACKEND_URL}/api/github/callback`; webhook = `${BACKEND_URL}/api/github/webhook` |
+| CORS error in browser | Set `CLIENT_URL` to the exact public frontend origin (no trailing slash mismatch) and restart backend |
+| Prisma migration error | Use the non-pooled `DIRECT_URL`; ensure schema SQL utilities/RLS are applied on a fresh DB; run `docker compose run --rm backend npx prisma migrate deploy` |
+| Registry push fails in CD | Check `CONTAINER_REGISTRY` is `registry/namespace`, credentials have package write permission; GHCR needs a PAT with `write:packages` (and server `docker login` if package is private) |
 
 ## Backend setup (Supabase)
 
@@ -304,7 +572,7 @@ cd backend && npm run dev
 - Browser-level manual UI walk-through and responsive rendering at desktop/tablet/mobile breakpoints (lint/build pass and the layout uses responsive Tailwind breakpoints across 18 files; no browser automation is installed in this environment)
 - Frontend network-failure UX is implemented (axios timeout 15 s, "Cannot reach the server…" message, error states with retry) and reviewed, but not exercised with a browser against a stopped backend
 - **Real GitHub webhook delivery**: the webhook endpoint is verified locally with valid/invalid/duplicate signed requests, but no real delivery from GitHub via a public tunnel has been received yet (requires repository admin + tunnel)
-- **Workflows on GitHub**: `.github/workflows/ci.yml` and `cd.yml` are syntax-checked locally but have not run on GitHub yet; **CD deployment has not executed** because no hosting provider/target is configured (`DEPLOY_ENABLED` unset → deploy job skipped)
+- **Workflows on GitHub**: live Phase 2 verification ran CI successfully, ran the CD workflow with the deploy job skipped (gate only), and delivered `ping` + `workflow_run` webhooks with `200 OK`; **actual CD deployment has still not executed** because no hosting server/target is configured (`DEPLOY_ENABLED` unset → deploy job skipped). Phase 3 local Docker build/Compose testing is listed in the Docker section above; public Docker deployment is also pending external infrastructure.
 - **Live GitHub API calls for workflows/runs/artifact**: integration tests mock `fetch`; a real connected GitHub OAuth account is needed to verify live API behavior
 - **Browser pass for new pipeline UI**: the dashboard pipelines panel and `/pipelines/:id` detail page were not walked through in a browser (lint + production build pass)
 
@@ -315,7 +583,7 @@ cd backend && npm run dev
 - **Auth hardening**: add rate limiting (e.g. `express-rate-limit`) to `/api/auth/*`, enable Supabase CAPTCHA, and consider refreshing tokens client-side before expiry (the API already exposes `/api/auth/refresh`).
 - **CORS**: `http://localhost:5173` is always allowed in addition to `CLIENT_URL`; remove it for production deployments.
 - **Live webhook + tunnel**: add the repository webhook with `GITHUB_WEBHOOK_SECRET`, expose the local API (e.g. cloudflared/ngrok), run a workflow in a linked repo, and confirm the delivery updates the dashboard.
-- **CI/CD deployment target**: choose a hosting provider, configure the `staging`/`production` GitHub Environments + deployment secrets/variables documented in `docs/CI_CD.md`, then arm `DEPLOY_ENABLED`; until then CD skips deployment by design.
+- **CI/CD deployment target**: choose a Docker-capable hosting server, configure the `staging`/`production` GitHub Environments + deployment secrets/variables documented in `docs/CI_CD.md` (optionally `CONTAINER_REGISTRY` + registry secrets), then arm `DEPLOY_ENABLED`; until then CD skips publishing/deployment by design.
 - **CI live integration tests**: GitHub Actions currently runs the offline suites (live DB/Supabase suites skip); optionally add a dedicated Supabase test project and pass its secrets to the CI test step.
 - **GitHub OAuth live pass**: once you fill `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET`, click-test the real redirect → approve → `/dashboard?github=connected` loop and a real repo list (everything except the GitHub-controlled screens is already verified; see the GitHub integration section).
 - **Unused column**: `Project.project_type` exists in the schema/DB but is not accepted by the API/UI yet.
@@ -324,9 +592,18 @@ cd backend && npm run dev
 ## Installation & run (summary)
 
 ### Prerequisites
-- Node.js 18+
+- Node.js 22+ (LTS; required by the current Supabase JS client for auth WebSocket support)
 - npm
 - A Supabase project (free tier is enough)
+- Docker Desktop or Docker Engine + Compose v2 (for the Docker workflow)
+
+### Docker (recommended for production-like run)
+
+```bash
+cp .env.example .env    # fill in root .env (Supabase, GitHub, CLIENT_URL/BACKEND_URL)
+docker compose up -d --build
+# open http://localhost:8080
+```
 
 ### Backend
 ```bash
